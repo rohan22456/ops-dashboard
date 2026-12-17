@@ -1,0 +1,63 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Morning ops check</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--mute:#667085;--bad:#b42318;--ok:#067647;--line:#e4e7ec}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:980px;margin:0 auto;padding:20px}h1{font-size:20px;margin:0 0 12px}
+.bar{display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin-bottom:16px}
+label{font-size:12px;color:var(--mute);display:flex;flex-direction:column;gap:4px}
+select,input{padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:inherit}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px}
+.card,.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}
+.cards .card{margin:0}.big{font-size:28px;font-weight:650}.sub{color:var(--mute);font-size:13px}
+.bad{color:var(--bad)}.alert{border-left:4px solid var(--bad);padding:6px 10px;background:#fef3f2;margin-bottom:8px}
+table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left}.scroll{overflow-x:auto}h2{font-size:15px;margin:0 0 8px}
+</style></head><body><main>
+<h1>Morning ops check</h1>
+<div class="bar">
+ <label>Service<select id="service"></select></label>
+ <label>From<input type="date" id="from"></label>
+ <label>To<input type="date" id="to"></label>
+</div>
+<div id="alerts"></div>
+<div class="cards" id="cards"></div>
+<div class="panel"><h2>Daily error rate</h2><div id="chart"></div></div>
+<div class="panel scroll"><h2>By service</h2><table id="table"></table></div>
+<details class="panel"><summary id="qsum"></summary><ul id="qlist" class="sub"></ul></details>
+<script>
+const $=id=>document.getElementById(id);
+const pct=x=>x==null?'–':(x*100).toFixed(2)+'%', ms=x=>x==null?'–':Math.round(x)+' ms', usd=x=>'$'+Math.round(x).toLocaleString();
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let ready=false;
+async function load(){
+  const q=new URLSearchParams();
+  for(const k of ['service','from','to']) if($(k).value) q.set(k,$(k).value);
+  const d=await (await fetch('/api/usage?'+q)).json();
+  if(!ready){ready=true;
+    $('service').innerHTML='<option value="">All services</option>'+d.services.map(s=>`<option>${esc(s)}</option>`).join('');
+    for(const k of ['from','to']){$(k).min=d.range.min;$(k).max=d.range.max;}}
+  render(d);
+}
+function delta(t,key,fmt){ if(!t) return ''; const a=t.prior[key],b=t.recent[key]; if(a==null||b==null) return '';
+  return `<div class="sub">last ${t.windowDays}d vs prior: ${fmt(a)} → ${fmt(b)}</div>`; }
+function render(d){
+  const o=d.overall, t=o.trend;
+  if(!d.daily.length){ $('cards').innerHTML='<div class="card">No data for this selection.</div>'; $('alerts').innerHTML=''; $('chart').innerHTML=''; $('table').innerHTML=''; return; }
+  $('alerts').innerHTML=d.perService.filter(s=>s.trend&&s.trend.worse.length).map(s=>{const t=s.trend;
+    return `<div class="alert"><b>${esc(s.service)}</b> is getting worse (${t.worse.join(' and ')}): error rate ${pct(t.prior.errorRate)} → ${pct(t.recent.errorRate)}, p95 ${ms(t.prior.p95Ms)} → ${ms(t.recent.p95Ms)} (last ${t.windowDays} days vs the ${t.windowDays} before).</div>`}).join('');
+  $('cards').innerHTML=
+   `<div class="card"><div class="sub">Error rate</div><div class="big">${pct(o.errorRate)}</div>${delta(t,'errorRate',pct)}</div>
+    <div class="card"><div class="sub">p95 latency (request-weighted)</div><div class="big">${ms(o.p95Ms)}</div>${delta(t,'p95Ms',ms)}</div>
+    <div class="card"><div class="sub">Cost in range</div><div class="big">${usd(o.costUsd)}</div>${o.costGaps?`<div class="sub">${o.costGaps} row(s) with invalid cost excluded</div>`:''}</div>`;
+  const W=900,H=140,max=Math.max(...d.daily.map(x=>x.errorRate),0.001),n=d.daily.length;
+  const pts=d.daily.map((x,i)=>`${n>1?i*W/(n-1):W/2},${H-6-(x.errorRate/max)*(H-14)}`).join(' ');
+  $('chart').innerHTML=`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Daily error rate"><polyline fill="none" stroke="#b42318" stroke-width="2" points="${pts}"/></svg>
+   <div class="sub">${esc(d.daily[0].date)} to ${esc(d.daily[n-1].date)} · peak ${pct(max)}</div>`;
+  $('table').innerHTML='<tr><th>Service</th><th>Requests</th><th>Error rate</th><th>p95</th><th>Cost</th><th>Trend</th></tr>'+
+   d.perService.map(s=>`<tr><td>${esc(s.service)}</td><td>${s.requests.toLocaleString()}</td><td>${pct(s.errorRate)}</td><td>${ms(s.p95Ms)}</td><td>${usd(s.costUsd)}</td><td class="${s.trend&&s.trend.worse.length?'bad':''}">${s.trend?(s.trend.worse.length?'worse':'steady'):'–'}</td></tr>`).join('');
+  const q=d.quality; $('qsum').textContent=`Data quality: ${q.issues.length} issue(s) handled in ${q.rowsIn} rows`;
+  $('qlist').innerHTML=q.issues.map(i=>`<li>${esc(i.type)} · ${esc(i.date)} ${esc(i.service)} — ${esc(i.detail)}</li>`).join('');
+}
+for(const k of ['service','from','to']) $(k).addEventListener('change',load);
+load();
+</script></main></body></html>
